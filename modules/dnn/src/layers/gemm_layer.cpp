@@ -6,6 +6,7 @@
 #include "layers_common.hpp"
 #include "../net_impl.hpp"
 #include "cpu_kernels/fusion_apply.hpp"
+#include "cpu_kernels/gemm_select.hpp"
 // backends
 #include "../op_cuda.hpp"
 #ifdef HAVE_CUDA
@@ -19,7 +20,7 @@ using namespace cv::dnn::cuda4dnn;
 #include "../op_vkcom.hpp"
 
 #include <opencv2/dnn/shape_utils.hpp>
-#include "cpu_kernels/fast_gemm.hpp"
+#include "cpu_kernels/gemm_dispatch.hpp"
 #include "cpu_kernels/mlas_gemm.hpp"
 
 namespace cv { namespace dnn {
@@ -59,13 +60,24 @@ class GemmLayerImpl CV_FINAL : public GemmLayer {
 public:
     mutable int inpType = -1;
 
+    // A and B scale the product; C is the bias and would need beta, so it is refused.
+    static bool foldScaleOp(Layer* self, int slot, float scale)
+    {
+        if (slot != 0 && slot != 1)
+            return false;
+        static_cast<GemmLayerImpl*>(self)->alpha *= scale;
+        return true;
+    }
+
     static bool absorbOp(Layer* self, const Ptr<AdjacencyGraph>& expr)
     {
         return static_cast<GemmLayerImpl*>(self)->fusion.take(expr);
     }
 
     GemmLayerImpl(const LayerParams& params) {
-        registerFusionOpsOnce<GemmLayerImpl>({ nullptr, &GemmLayerImpl::absorbOp });
+        registerFusionOpsOnce<GemmLayerImpl>({ nullptr, &GemmLayerImpl::absorbOp, false,
+                                               nullptr, nullptr,
+                                               &GemmLayerImpl::foldScaleOp });
         setParamsFrom(params);
 
         trans_a = params.get<bool>("transA", false);
@@ -344,11 +356,22 @@ public:
             thin_packed_B.clear();
             thin_packed_B.shrink_to_fit();
 
-            bool mlas_packed = false;
+            engine_B.release();
+            if (blobs[0].type() == CV_32F && gemmEngineEnabled()) {
+                std::vector<Mat> outputs;
+                outputs_arr.getMatVector(outputs);
+                const auto shape_A = shape(inputs[0]), shape_Y = shape(outputs[0]);
+                const int na = shape_A.back(), N = shape_Y.back();
+                const int ma = shape_A.size() >= 2 ? shape_A[shape_A.size() - 2] : 1;
+                const int K = trans_a ? ma : na;
+                engine_B.pack(blobs[0].ptr<const float>(), blobs[0].step[0], N, K, trans_b);
+            }
+
+            bool mlas_packed = !engine_B.empty();
 #ifdef HAVE_MLAS
             packed_B_mlas.release();
             packed_B_mlas_M = packed_B_mlas_N = packed_B_mlas_K = 0;
-            if (mlasAvailable() && !opt.use_rvv) {
+            if (!mlas_packed && mlasAvailable() && !opt.use_rvv) {
                 std::vector<Mat> outputs;
                 outputs_arr.getMatVector(outputs);
                 const auto shape_A = shape(inputs[0]);
@@ -390,11 +413,11 @@ public:
                         const int K = trans_b ? blobs[0].size[1] : blobs[0].size[0];
                         const int rows_thin = flatten_a ? shape_Y[shape_Y.size() - 2]
                                                         : (int)(Y.total() / (size_t)N);
-                        if (fastGemmThinEligible(rows_thin, N, K)) {
-                            thin_packed_B.resize(fastGemmThinPackBSize(N, K));
+                        if (hal::fastGemmThinEligible(rows_thin, N, K)) {
+                            thin_packed_B.resize(hal::fastGemmThinPackBSize(N, K));
                             const size_t ldb_K = trans_b ? 1 : N;
                             const size_t ldb_N = trans_b ? K : 1;
-                            fastGemmThinPackB(N, K, blobs[0].ptr<const float>(),
+                            hal::fastGemmThinPackB(N, K, blobs[0].ptr<const float>(),
                                               ldb_K, ldb_N, thin_packed_B.data());
                         }
                     }
@@ -469,8 +492,11 @@ public:
         // GEMM row count spans those dims as well: rows = total(Y)/N.
         const int rows = flatten_a ? M : (int)(Y.total() / (size_t)N);
 
+        const bool engineB = constB(mode) && !engine_B.empty() && engine_B.n == N && engine_B.k == K;
+        const bool haveC = constC(mode) || inputs.size() >= 3;
+
         // broadcast C and copy C to output
-        if (constC(mode) || inputs.size() >= 3) {
+        if (haveC) {
             float *ptr_y = Y.ptr<float>();
             if (flatten_a) {
                 if (!constC(mode) || broadcast_C.empty()) {
@@ -533,7 +559,7 @@ public:
                     }
                 }
             }
-        } else { // initialization
+        } else if (!engineB) { // initialization (the engine writes Y itself)
             float *ptr_y = Y.ptr<float>();
             size_t total = Y.total();
             constexpr size_t PAR_THRESHOLD = 1u << 14;
@@ -547,6 +573,13 @@ public:
                     std::memset(ptr_y + st, 0, (en - st) * sizeof(float));
                 }, nthreads);
             }
+        }
+
+        if (engineB) {
+            engine_B.gemm(0, A.ptr<const float>(), (size_t)na * sizeof(float), trans_a, Y.ptr<float>(),
+                          (size_t)N * sizeof(float), rows, alpha, haveC ? 1.f : 0.f, true);
+            fusion.run(Y);
+            return;
         }
 
         if (constB(mode)) {
@@ -567,13 +600,13 @@ public:
 #endif
             CV_CheckGT(packed_B.size(), static_cast<size_t>(0), "DNN/Gemm: constant B is not pre-packed");
             if (!thin_packed_B.empty()) {
-                fastGemmThin(rows, N, K, alpha, A.ptr<const float>(), na, 1,
+                hal::fastGemmThin(rows, N, K, alpha, A.ptr<const float>(), na, 1,
                              thin_packed_B.data(), 1.f, Y.ptr<float>(), N, opt.multi_thread);
             } else {
-                fastGemm(trans_a, rows, N, K, alpha, A.ptr<const float>(), na, packed_B.data(), 1.f, Y.ptr<float>(), N, opt);
+                hal::fastGemm(trans_a, rows, N, K, alpha, A.ptr<const float>(), na, packed_B.data(), 1.f, Y.ptr<float>(), N, opt);
             }
         } else {
-            fastGemmBatch(trans_a, trans_b, alpha, A, inputs[1], 1.f, Y, opt);
+            dispatchGemmBatch(trans_a, trans_b, alpha, A, inputs[1], 1.f, Y, opt);
         }
         fusion.run(Y);
     }
@@ -817,6 +850,7 @@ private:
     bool const_C;
     bool have_bias;
     std::vector<float> packed_B;
+    EngineGemmB engine_B;  // constant B packed for the core GEMM engine (Arm)
     std::vector<float> thin_packed_B;
 #ifdef HAVE_MLAS
     cv::Mat packed_B_mlas;
